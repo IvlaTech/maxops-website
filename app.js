@@ -17,6 +17,11 @@ const EVENT_NAMES = {
   'request.reopened': 'Заявка возвращена в работу',
 };
 const NAV_ITEMS = {
+  guest: [
+    { id: 'dashboard', label: 'Обзор', icon: '▦' },
+    { id: 'requests', label: 'Заявки', icon: '◷' },
+    { id: 'settings', label: 'Настройки', icon: '⚙' },
+  ],
   admin: [
     { id: 'dashboard', label: 'Обзор', icon: '▦' },
     { id: 'requests', label: 'Заявки', icon: '◷' },
@@ -34,6 +39,21 @@ const NAV_ITEMS = {
     { id: 'master-history', label: 'История', icon: '✓' },
   ],
 };
+const TAB_ROUTES = {
+  dashboard: '/overview',
+  requests: '/requests',
+  references: '/references',
+  settings: '/settings',
+  account: '/profile',
+  'tenant-new': '/new-request',
+  'tenant-history': '/request-history',
+  'master-available': '/available',
+  'master-current': '/current',
+  'master-history': '/history',
+};
+const ROUTE_TABS = Object.fromEntries(
+  Object.entries(TAB_ROUTES).map(([tab, route]) => [route, tab]),
+);
 let refreshInProgress;
 
 function readStoredSession() {
@@ -53,6 +73,11 @@ const state = {
   connection: 'unknown',
   session: readStoredSession(),
   tab: 'dashboard',
+  sidebarCollapsed: (() => {
+    try { return localStorage.getItem('maxops-sidebar-collapsed') === 'true'; }
+    catch { return false; }
+  })(),
+  mobileSidebarOpen: false,
   message: null,
   error: null,
   dashboard: null,
@@ -76,6 +101,7 @@ const state = {
   photoThumbnailGeneration: 0,
   photoRetentionDays: 7,
   busy: false,
+  masterLoading: false,
 };
 
 const root = document.querySelector('#app');
@@ -220,9 +246,9 @@ function requestStatus(status) {
 }
 
 function navButtons() {
-  const items = NAV_ITEMS[currentUser()?.role] || [];
+  const items = NAV_ITEMS[currentUser()?.role] || NAV_ITEMS.guest;
   return items.map((item) => `
-    <button class="nav-button ${state.tab === item.id ? 'active' : ''}" type="button" data-tab="${item.id}">
+    <button class="nav-button ${state.tab === item.id ? 'active' : ''}" type="button" data-tab="${item.id}" title="${escapeHtml(item.label)}" aria-label="${escapeHtml(item.label)}">
       <span class="nav-icon" aria-hidden="true">${item.icon}</span><span>${item.label}</span>
     </button>
   `).join('');
@@ -243,39 +269,186 @@ function shellTitle() {
   return active?.label || 'Обзор';
 }
 
-function render() {
+async function switchRouteContent(tab, replace, animate, direction) {
+  const path = pathForTab(tab);
+  if (replace) history.replaceState({ tab }, '', path);
+  else if (location.pathname !== path) history.pushState({ tab }, '', path);
+
+  const updateRoute = () => {
+    state.tab = tab;
+    state.mobileSidebarOpen = false;
+    state.message = null;
+    state.error = null;
+    state.selectedRequest = null;
+    if (
+      (hasRole('tenant') && tab === 'tenant-history')
+      || (!hasRole('master') && !hasRole('tenant') && tab === 'requests')
+      || (!hasRole('master') && !hasRole('tenant') && tab === 'references')
+    ) {
+      state.busy = true;
+    }
+    if (hasRole('master')) {
+      state.masterLoading = true;
+    }
+    clearPhotoPreview();
+    clearPhotoThumbnails();
+    render();
+  };
+
+  if (
+    animate
+    && document.startViewTransition
+    && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    && !hasRole('master')
+    && !hasRole('tenant')
+  ) {
+    document.documentElement.dataset.routeDirection = direction;
+    const transition = document.startViewTransition(updateRoute);
+    transition.finished.finally(() => {
+      delete document.documentElement.dataset.routeDirection;
+    });
+  } else {
+    updateRoute();
+    if (animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      const main = document.querySelector('.main');
+      if (main) {
+        main.classList.remove('role-route-entering');
+        void main.offsetWidth;
+        main.classList.add('role-route-entering');
+        window.setTimeout(() => main.classList.remove('role-route-entering'), 260);
+      }
+    }
+  }
+  void loadTabData(tab);
+}
+
+function tabFromPath(pathname) {
+  if (pathname === '/' || pathname === '/login') return 'dashboard';
+  if (pathname.startsWith('/requests/')) return 'requests';
+  return ROUTE_TABS[pathname] || 'dashboard';
+}
+
+function pathForTab(tab) {
+  return TAB_ROUTES[tab] || '/overview';
+}
+
+function navigateToTab(tab, { replace = false, animate = true } = {}) {
+  void switchRouteContent(tab, replace, animate, 'forward');
+}
+
+async function loadTabData(tab) {
+  if (hasRole('master')) {
+    state.requests = [];
+    state.requestNextCursor = null;
+    state.requestCursor = null;
+    state.masterLoading = true;
+    const loadingFallback = window.setTimeout(() => {
+      if (state.masterLoading) {
+        state.masterLoading = false;
+        render();
+      }
+    }, 2000);
+    try {
+      await loadMasterRequests(tab);
+    } catch (error) {
+      setError(new Error(errorText(error)));
+    } finally {
+      window.clearTimeout(loadingFallback);
+      state.masterLoading = false;
+      render();
+      const main = document.querySelector('.main');
+      if (main && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        main.classList.remove('role-route-entering');
+        void main.offsetWidth;
+        main.classList.add('role-route-entering');
+        window.setTimeout(() => main.classList.remove('role-route-entering'), 260);
+      }
+    }
+    return;
+  }
+  if (tab === 'dashboard' && hasRole('admin')) {
+    try {
+      state.dashboard = await api('/dashboard/summary');
+      render();
+    } catch (error) {
+      setError(new Error(errorText(error)));
+      render();
+    }
+  } else if (tab === 'tenant-history' && hasRole('tenant')) {
+    state.busy = true;
+    try {
+      await loadRequests();
+    } catch (error) {
+      setError(new Error(errorText(error)));
+    } finally {
+      state.busy = false;
+      if (hasRole('master')) state.masterLoading = false;
+      render();
+    }
+  } else if (tab === 'requests' && !state.requests.length) {
+    state.busy = true;
+    try {
+      await loadRequests();
+    } catch (error) {
+      setError(new Error(errorText(error)));
+    } finally {
+      state.busy = false;
+      render();
+    }
+  } else if (tab === 'references' && (!state.tenants.length || !state.categories.length)) {
+    state.busy = true;
+    try {
+      await loadReferences();
+    } catch (error) {
+      setError(new Error(errorText(error)));
+    } finally {
+      state.busy = false;
+      render();
+    }
+  }
+}
+
+function renderContent() {
   const user = currentUser();
-  const accountLabel = user ? user.displayName : 'Не выполнен вход';
+  const accountLabel = user ? user.displayName : 'Войти';
   const avatar = user ? user.displayName.slice(0, 1).toUpperCase() : '?';
 
   root.innerHTML = `
-    <div class="app-shell">
-      <aside class="sidebar">
-        <div class="brand">
+    <div class="app-shell ${user ? '' : 'guest-shell'} ${state.sidebarCollapsed ? 'sidebar-collapsed' : ''} ${state.mobileSidebarOpen ? 'mobile-sidebar-open' : ''}">
+      <button class="sidebar-overlay" type="button" data-action="close-mobile-sidebar" aria-label="Закрыть меню"></button>
+      ${user ? `<aside class="sidebar" aria-label="Боковая навигация">
+        <div class="sidebar-header">
+          <div class="brand">
           <div class="brand-mark">МО</div>
           <div><div class="brand-name">Максимум Операции</div><div class="brand-caption">Заявки на обслуживание</div></div>
+          </div>
         </div>
         <div class="nav-label">Рабочее пространство</div>
         <nav class="nav-list" aria-label="Основная навигация">${navButtons()}</nav>
         <div class="sidebar-foot">
-          Сервис управления заявками<br>
-          <strong>Максимум Операции</strong>
+          <div class="sidebar-foot-brand">Сервис заявок · <strong>Максимум Операции</strong></div>
+          <button class="sidebar-toggle" type="button" data-action="toggle-sidebar" aria-label="${state.sidebarCollapsed ? 'Развернуть боковую панель' : 'Свернуть боковую панель'}" title="${state.sidebarCollapsed ? 'Развернуть меню' : 'Свернуть меню'}">
+            <span aria-hidden="true">${state.sidebarCollapsed ? '›' : '‹'}</span>
+          </button>
         </div>
-      </aside>
+      </aside>` : ''}
       <section class="workspace">
         <header class="topbar">
-          <div class="page-heading"><h1>${escapeHtml(shellTitle())}</h1><p>Заявки на обслуживание</p></div>
+          <div class="topbar-heading">
+            ${user ? '<button class="mobile-menu-button" type="button" data-action="open-mobile-sidebar" aria-label="Открыть меню"><span aria-hidden="true">☰</span></button>' : ''}
+            <div class="page-heading"><h1>${escapeHtml(shellTitle())}</h1><p>Заявки на обслуживание</p></div>
+          </div>
           <div class="topbar-right">
-            <div class="service-status"><span class="connection-dot ${state.connection === 'online' ? 'online' : state.connection === 'offline' ? 'offline' : ''}" aria-hidden="true"></span>${state.connection === 'online' ? 'Сервис доступен' : state.connection === 'offline' ? 'Нет соединения' : 'Подключение…'}</div>
+            <div class="service-status ${state.connection === 'offline' ? 'offline' : ''}"><span class="connection-dot ${state.connection === 'online' ? 'online' : state.connection === 'offline' ? 'offline' : ''}" aria-hidden="true"></span>${state.connection === 'online' ? 'Сервис доступен' : state.connection === 'offline' ? 'Нет соединения' : 'Подключение…'}</div>
             ${user?.role !== 'master' ? '<button class="button secondary small" type="button" data-action="open-api-settings">Настроить API</button>' : ''}
             ${user && user.role !== 'admin' ? '<button class="button secondary small" type="button" data-action="logout">Выйти</button>' : ''}
-            <div class="account-chip" title="${escapeHtml(roleName(user?.role))}">
+            ${user ? `<div class="account-chip" title="${escapeHtml(roleName(user.role))}">
               <span class="account-avatar">${escapeHtml(avatar)}</span>
               <span class="account-name">${escapeHtml(accountLabel)}</span>
-            </div>
+            </div>` : '<button class="button account-action" type="button" data-action="focus-login">Войти</button>'}
           </div>
         </header>
-        <nav class="mobile-nav" aria-label="Основная навигация">${navButtons()}</nav>
+        ${user ? `<nav class="mobile-nav" aria-label="Основная навигация">${navButtons()}</nav>` : ''}
         <main class="main">
           <div class="message-stack">${messageBlock()}</div>
           ${user ? renderView() : renderLogin()}
@@ -286,6 +459,10 @@ function render() {
     ${renderPhotoModal()}
     ${renderApiSettingsModal()}
   `;
+}
+
+function render() {
+  renderContent();
 }
 
 function renderPhotoModal() {
@@ -330,17 +507,30 @@ function renderApiSettingsModal() {
 function renderLogin() {
   return `
     <div class="login-wrap">
-      <section class="card login-card">
-        <div class="login-brand"><div class="brand-mark">МО</div><div><div class="brand-name">Максимум Операции</div><div class="brand-caption">Заявки на обслуживание</div></div></div>
-        <h2>Вход в систему</h2>
-        <p>Войдите под своей учётной записью, чтобы создать или обработать заявку.</p>
-        <form id="login-form" class="form-stack">
-          <div class="field"><label for="username">Логин</label><input id="username" name="username" autocomplete="username" required maxlength="80"></div>
-          <div class="field"><label for="password">Пароль</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="256"></div>
-          <div class="login-actions"><button class="button" type="submit" ${state.busy ? 'disabled' : ''}>Войти</button></div>
-        </form>
-        <div class="notice info space-top">Для получения доступа обратитесь к главному администратору.</div>
-      </section>
+      <div class="login-layout">
+        <section class="card login-card">
+          <div class="login-brand"><div class="brand-mark">МО</div><div><div class="brand-name">Максимум Операции</div><div class="brand-caption">Заявки на обслуживание</div></div></div>
+          <div class="login-heading">
+            <h2>Вход в систему</h2>
+            <p>Войдите под своей учётной записью, чтобы создать или обработать заявку.</p>
+          </div>
+          <form id="login-form" class="form-stack">
+            <div class="field"><label for="username">Логин</label><input id="username" name="username" autocomplete="username" placeholder="Введите логин" required maxlength="80"></div>
+            <div class="field"><label for="password">Пароль</label><input id="password" name="password" type="password" autocomplete="current-password" placeholder="Введите пароль" required maxlength="256"></div>
+            <div class="login-actions"><button class="button" type="submit" ${state.busy ? 'disabled' : ''}>Войти в систему</button></div>
+          </form>
+          <div class="notice info login-notice"><span class="notice-icon" aria-hidden="true">i</span><span>Для получения доступа обратитесь к главному администратору.</span></div>
+        </section>
+        <aside class="login-guide" aria-label="Как начать работу">
+          <div class="guide-icon" aria-hidden="true">✓</div>
+          <h3>Начните работу в три шага</h3>
+          <ol>
+            <li><span>1</span><div><strong>Войдите</strong><p>Используйте выданные логин и пароль.</p></div></li>
+            <li><span>2</span><div><strong>Выберите раздел</strong><p>Создавайте, назначайте или отслеживайте заявки.</p></div></li>
+            <li><span>3</span><div><strong>Закройте задачу</strong><p>Добавьте фотоотчёт и комментарий исполнителя.</p></div></li>
+          </ol>
+        </aside>
+      </div>
     </div>
   `;
 }
@@ -404,7 +594,7 @@ function renderMasterTasks() {
   return `
     <div class="page-tools">
       <div><h2>${view.title}</h2><p>${view.description}</p></div>
-      <button class="button secondary" type="button" data-action="refresh-master-tasks" ${state.busy ? 'disabled' : ''}>Обновить</button>
+      <button class="button secondary" type="button" data-action="refresh-master-tasks" ${state.masterLoading ? 'disabled' : ''}>Обновить</button>
     </div>
     ${renderMasterTaskList(state.requests, state.tab, view.empty)}
     ${state.requestNextCursor ? '<div class="form-actions"><button class="button secondary" type="button" data-action="next-requests">Показать ещё</button></div>' : ''}
@@ -413,8 +603,13 @@ function renderMasterTasks() {
 
 function renderMasterTaskList(items, tab, emptyMessage) {
   if (!items.length) {
-    const message = state.busy ? 'Загружаем задачи…' : emptyMessage;
-    return `<section class="card master-empty"><div class="empty-icon">◷</div><strong>${message}</strong></section>`;
+    if (state.masterLoading) {
+      return `<div class="master-task-list master-task-skeleton" aria-label="Загрузка задач">
+        <section class="card master-task-card skeleton-card"><span class="skeleton-line short"></span><span class="skeleton-line title"></span><span class="skeleton-line"></span><span class="skeleton-line action"></span></section>
+        <section class="card master-task-card skeleton-card"><span class="skeleton-line short"></span><span class="skeleton-line title"></span><span class="skeleton-line"></span><span class="skeleton-line action"></span></section>
+      </div>`;
+    }
+    return `<section class="card master-empty"><div class="empty-icon">◷</div><strong>${emptyMessage}</strong></section>`;
   }
   return `<div class="master-task-list">${items.map((item) => renderMasterTaskCard(item, tab)).join('')}</div>`;
 }
@@ -498,7 +693,9 @@ function renderTenantHistory() {
     </div>
     ${state.requests.length
       ? `<div class="tenant-request-list">${state.requests.map(renderTenantRequestCard).join('')}</div>`
-      : `<section class="card empty-state">${state.busy ? 'Загружаем заявки…' : 'Заявок пока нет.'}</section>`}
+      : state.busy
+        ? `<div class="tenant-request-list master-task-skeleton" aria-label="Загрузка заявок"><section class="card tenant-request-card skeleton-card"><span class="skeleton-line short"></span><span class="skeleton-line title"></span><span class="skeleton-line"></span></section><section class="card tenant-request-card skeleton-card"><span class="skeleton-line short"></span><span class="skeleton-line title"></span><span class="skeleton-line"></span></section></div>`
+        : `<section class="card empty-state">Заявок пока нет.</section>`}
     ${state.requestNextCursor ? '<div class="form-actions"><button class="button secondary" type="button" data-action="next-requests">Показать ещё</button></div>' : ''}
     <div class="form-actions"><button class="button" type="button" data-tab="tenant-new">Создать заявку</button></div>
   `;
@@ -933,8 +1130,12 @@ async function refreshCurrentData() {
     tasks.push(loadPhotoRetention());
   }
   if (user.role === 'master') {
-    state.tab = 'master-available';
-    tasks.push(loadMasterRequests('master-available'));
+    const tab = ['master-available', 'master-current', 'master-history'].includes(state.tab)
+      ? state.tab
+      : 'master-available';
+    state.tab = tab;
+    state.busy = true;
+    tasks.push(loadMasterRequests(tab));
   } else {
     if (user.role === 'admin') {
       tasks.push(loadReferences());
@@ -945,13 +1146,42 @@ async function refreshCurrentData() {
   }
   const results = await Promise.allSettled(tasks);
   const failed = results.find((result) => result.status === 'rejected');
+  state.busy = false;
+  state.masterLoading = false;
   if (failed) throw failed.reason;
+}
+
+function updateLoadingView() {
+  if (hasRole('master')) {
+    const refreshButton = document.querySelector('[data-action="refresh-master-tasks"]');
+    if (refreshButton) refreshButton.disabled = true;
+    const taskRegion = document.querySelector('.main');
+    const currentList = taskRegion?.querySelector('.master-task-list');
+    if (currentList) {
+      currentList.innerHTML = `
+        <section class="card master-task-card skeleton-card"><span class="skeleton-line short"></span><span class="skeleton-line title"></span><span class="skeleton-line"></span><span class="skeleton-line action"></span></section>
+        <section class="card master-task-card skeleton-card"><span class="skeleton-line short"></span><span class="skeleton-line title"></span><span class="skeleton-line"></span><span class="skeleton-line action"></span></section>
+      `;
+      currentList.classList.add('master-task-skeleton');
+    } else {
+      const emptyState = taskRegion?.querySelector('.master-empty');
+      if (emptyState) {
+        emptyState.outerHTML = `
+          <div class="master-task-list master-task-skeleton" aria-label="Загрузка задач">
+            <section class="card master-task-card skeleton-card"><span class="skeleton-line short"></span><span class="skeleton-line title"></span><span class="skeleton-line"></span><span class="skeleton-line action"></span></section>
+            <section class="card master-task-card skeleton-card"><span class="skeleton-line short"></span><span class="skeleton-line title"></span><span class="skeleton-line"></span><span class="skeleton-line action"></span></section>
+          </div>
+        `;
+      }
+    }
+  }
 }
 
 async function perform(action) {
   if (state.busy) return;
   state.busy = true;
-  render();
+  if (hasRole('master')) state.masterLoading = true;
+  updateLoadingView();
   try {
     await action();
   } catch (error) {
@@ -968,9 +1198,10 @@ async function login(form) {
   clearAccountData();
   state.session = session;
   sessionStorage.setItem('maxops-web-session', JSON.stringify(session));
-  state.tab = session.user.role === 'master'
+  const tab = session.user.role === 'master'
     ? 'master-available'
     : session.user.role === 'tenant' ? 'tenant-new' : 'dashboard';
+  navigateToTab(tab, { replace: true, animate: false });
   state.selectedRequest = null;
   await refreshCurrentData();
   await checkHealth(false);
@@ -990,7 +1221,10 @@ async function logout() {
     state.photoModalName = '';
     state.session = null;
     sessionStorage.removeItem('maxops-web-session');
+    history.replaceState({ tab: 'dashboard' }, '', '/login');
+    state.tab = 'dashboard';
     setMessage('Вы вышли из аккаунта.');
+    render();
   }
 }
 
@@ -1096,6 +1330,7 @@ async function assignSelf(id, expectedVersion) {
   });
   state.selectedRequest = null;
   state.tab = 'master-current';
+  history.pushState({ tab: 'master-current' }, '', '/current');
   await loadMasterRequests('master-current');
   setMessage('Задача добавлена в текущие.');
 }
@@ -1118,6 +1353,7 @@ async function completeRequest(form) {
     state.selectedRequest = null;
     clearPhotoThumbnails();
     state.tab = 'master-history';
+    history.pushState({ tab: 'master-history' }, '', '/history');
     await loadMasterRequests('master-history');
     setMessage('Задача завершена и добавлена в историю.');
   } else {
@@ -1321,38 +1557,39 @@ document.addEventListener('click', (event) => {
   const tabButton = event.target.closest('[data-tab]');
   if (tabButton) {
     const { tab } = tabButton.dataset;
-    if (tab && tab !== state.tab) {
-      state.tab = tab;
-      state.message = null;
-      state.error = null;
-      if (state.selectedRequest) clearRequestPhotoPreview();
-      state.selectedRequest = null;
-      clearPhotoPreview();
-      clearPhotoThumbnails();
-      if (hasRole('master')) {
-        state.requests = [];
-        state.requestNextCursor = null;
-        state.requestCursor = null;
-      }
-      render();
-      if (hasRole('master')) {
-        perform(() => loadMasterRequests(tab));
-      } else if (tab === 'dashboard' && hasRole('admin')) {
-        perform(async () => { state.dashboard = await api('/dashboard/summary'); });
-      } else if (tab === 'tenant-history' && hasRole('tenant')) {
-        perform(loadRequests);
-      } else if (tab === 'requests' && !state.requests.length) {
-        perform(loadRequests);
-      } else if (tab === 'references' && (!state.tenants.length || !state.categories.length)) {
-        perform(loadReferences);
-      }
-    }
+    if (tab && tab !== state.tab) navigateToTab(tab);
     return;
   }
   const actionButton = event.target.closest('[data-action]');
   if (!actionButton) return;
   const { action, id } = actionButton.dataset;
   switch (action) {
+    case 'toggle-sidebar':
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      try { localStorage.setItem('maxops-sidebar-collapsed', String(state.sidebarCollapsed)); }
+      catch {}
+      state.mobileSidebarOpen = false;
+      const shell = document.querySelector('.app-shell');
+      shell?.classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
+      shell?.classList.remove('mobile-sidebar-open');
+      const toggle = actionButton;
+      toggle.setAttribute('aria-label', state.sidebarCollapsed ? 'Развернуть боковую панель' : 'Свернуть боковую панель');
+      toggle.title = state.sidebarCollapsed ? 'Развернуть меню' : 'Свернуть меню';
+      const icon = toggle.querySelector('span');
+      if (icon) icon.textContent = state.sidebarCollapsed ? '›' : '‹';
+      break;
+    case 'open-mobile-sidebar':
+      state.mobileSidebarOpen = true;
+      document.querySelector('.app-shell')?.classList.add('mobile-sidebar-open');
+      break;
+    case 'close-mobile-sidebar':
+      state.mobileSidebarOpen = false;
+      document.querySelector('.app-shell')?.classList.remove('mobile-sidebar-open');
+      break;
+    case 'focus-login':
+      document.querySelector('#username')?.focus();
+      document.querySelector('.login-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      break;
     case 'clear-message':
       state.error = null;
       state.message = null;
@@ -1589,6 +1826,10 @@ document.addEventListener('change', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && state.mobileSidebarOpen) {
+    state.mobileSidebarOpen = false;
+    render();
+  }
   if (event.key === 'Escape' && state.photoModalUrl) closePhotoModal();
   if (event.key === 'Escape' && state.apiSettingsOpen) {
     state.apiSettingsOpen = false;
@@ -1596,8 +1837,29 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
+window.addEventListener('popstate', () => {
+  if (!currentUser()) {
+    state.tab = 'dashboard';
+    history.replaceState({ tab: 'dashboard' }, '', '/login');
+    render();
+    return;
+  }
+  const tab = tabFromPath(location.pathname);
+  void switchRouteContent(tab, true, true, 'back');
+});
+
 async function initialize() {
   try {
+    if (!state.session) {
+      if (location.pathname !== '/' && location.pathname !== '/login') {
+        history.replaceState({ tab: 'dashboard' }, '', '/login');
+      }
+    } else {
+      const routeTab = tabFromPath(location.pathname);
+      if (routeTab !== 'dashboard' || location.pathname === '/overview') {
+        state.tab = routeTab;
+      }
+    }
     const configResponse = await fetch('/__config');
     const config = await configResponse.json();
     if (!configResponse.ok || typeof config.apiUrl !== 'string') {
@@ -1605,6 +1867,10 @@ async function initialize() {
     }
     state.apiUrl = config.apiUrl;
     state.canChangeApi = Boolean(config.canChangeApi);
+    if (state.session?.user?.role === 'master') {
+      state.masterLoading = true;
+      state.requests = [];
+    }
     render();
     await checkHealth(false);
     if (state.session?.accessToken) {
@@ -1621,9 +1887,18 @@ async function initialize() {
         }
       }
       if (state.session) {
-        if (state.session.user.role === 'tenant' && !['tenant-new', 'tenant-history'].includes(state.tab)) {
-          state.tab = 'tenant-new';
-        }
+        if (
+          state.session.user.role === 'tenant'
+          && !['tenant-new', 'tenant-history'].includes(state.tab)
+        ) state.tab = tabFromPath(location.pathname) === 'tenant-history' ? 'tenant-history' : 'tenant-new';
+        if (
+          state.session.user.role === 'master'
+          && ['dashboard', 'requests', 'references', 'settings', 'account'].includes(state.tab)
+        ) state.tab = tabFromPath(location.pathname) === 'master-history'
+          ? 'master-history'
+          : tabFromPath(location.pathname) === 'master-current'
+            ? 'master-current'
+            : 'master-available';
         try {
           await refreshCurrentData();
         } catch (error) {

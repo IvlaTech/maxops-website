@@ -52,6 +52,9 @@ test('serves the panel and restricts API configuration changes to the local comp
   const page = await fetch(panelUrl);
   assert.equal(page.status, 200);
   assert.match(await page.text(), /Заявки на обслуживание · Максимум Операции/);
+  const routedPage = await fetch(`${panelUrl}/overview`);
+  assert.equal(routedPage.status, 200);
+  assert.match(await routedPage.text(), /Заявки на обслуживание · Максимум Операции/);
   assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
 
   const config = await fetch(`${panelUrl}/__config`);

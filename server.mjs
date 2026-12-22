@@ -191,7 +191,23 @@ export function createServer({ apiUrl = 'http://127.0.0.1:8000' } = {}) {
       return jsonResponse(response, 405, { error: 'Метод не поддерживается' });
     }
 
-    const entry = STATIC_FILES.get(requestUrl.pathname);
+    let entry = STATIC_FILES.get(requestUrl.pathname);
+    const appRoutes = new Set([
+      '/login',
+      '/overview',
+      '/requests',
+      '/references',
+      '/settings',
+      '/profile',
+      '/new-request',
+      '/request-history',
+      '/available',
+      '/current',
+      '/history',
+    ]);
+    if (!entry && (appRoutes.has(requestUrl.pathname) || /^\/requests\/[^/]+$/.test(requestUrl.pathname))) {
+      entry = ['index.html', 'text/html; charset=utf-8'];
+    }
     if (!entry) {
       return jsonResponse(response, 404, { error: 'Страница не найдена' });
     }
